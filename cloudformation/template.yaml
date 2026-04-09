@@ -1,0 +1,497 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Minecraft Self-Healing Spot Instance Infrastructure
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC to deploy into
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Subnets for instance placement (must include the AZ of the data volume)
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: AMI ID (defaults to latest Amazon Linux 2023)
+  InstanceTypes:
+    Type: String
+    Default: t3.medium,t3a.medium,c6a.large,m6a.large,m6i.large,c5a.large
+    Description: Comma-separated instance types (Spot preference order, all 4GB+ RAM)
+  KeyName:
+    Type: String
+    Default: ""
+    Description: EC2 key pair name (optional, for SSH access)
+  EbsVolumeSize:
+    Type: Number
+    Default: 20
+    Description: Size of the Minecraft data EBS volume in GB
+  SshCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: CIDR for SSH access
+
+Conditions:
+  HasKeyName: !Not [!Equals [!Ref KeyName, ""]]
+
+Resources:
+
+  # ---- SSM Parameters ----
+  ParamInstanceId:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /minecraft/instance-id
+      Type: String
+      Value: none
+
+  ParamEbsVolumeId:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /minecraft/ebs-volume-id
+      Type: String
+      Value: !Ref DataVolume
+
+  ParamEipAllocationId:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /minecraft/eip-allocation-id
+      Type: String
+      Value: !GetAtt ElasticIP.AllocationId
+
+  ParamInstanceTypes:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /minecraft/instance-types
+      Type: String
+      Value: !Ref InstanceTypes
+
+  ParamLaunchTemplateId:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /minecraft/launch-template-id
+      Type: String
+      Value: !Ref LaunchTemplate
+
+  ParamSubnetIds:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /minecraft/subnet-ids
+      Type: String
+      Value: !Join [",", !Ref SubnetIds]
+
+  # ---- Networking ----
+  ElasticIP:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: minecraft-eip
+
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Minecraft server access
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 25565
+          ToPort: 25565
+          CidrIp: 0.0.0.0/0
+          Description: Minecraft
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref SshCidr
+          Description: SSH
+      Tags:
+        - Key: Name
+          Value: minecraft-sg
+
+  # ---- Storage ----
+  DataVolume:
+    Type: AWS::EC2::Volume
+    DeletionPolicy: Retain
+    Properties:
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Size: !Ref EbsVolumeSize
+      VolumeType: gp3
+      Tags:
+        - Key: Name
+          Value: minecraft-data
+
+  # ---- IAM: EC2 Instance Role ----
+  Ec2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: minecraft-ec2-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: minecraft-ec2-policy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/minecraft/*
+
+  Ec2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref Ec2Role
+
+  # ---- IAM: Lambda Role ----
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: minecraft-recovery-lambda-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: minecraft-recovery-policy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DetachVolume
+                  - ec2:AttachVolume
+                  - ec2:DescribeVolumes
+                  - ec2:DescribeInstances
+                  - ec2:DescribeSubnets
+                  - ec2:RunInstances
+                  - ec2:CreateTags
+                  - ec2:DisassociateAddress
+                  - ec2:AssociateAddress
+                  - ec2:DescribeAddresses
+                  - ec2:TerminateInstances
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:PutParameter
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/minecraft/*
+              - Effect: Allow
+                Action:
+                  - iam:PassRole
+                Resource: !GetAtt Ec2Role.Arn
+
+  # ---- Launch Template ----
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: minecraft-server
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        SecurityGroupIds:
+          - !GetAtt SecurityGroup.GroupId
+        IamInstanceProfile:
+          Arn: !GetAtt Ec2InstanceProfile.Arn
+        KeyName: !If [HasKeyName, !Ref KeyName, !Ref "AWS::NoValue"]
+        MetadataOptions:
+          HttpTokens: required
+          HttpEndpoint: enabled
+        UserData:
+          Fn::Base64: |
+            #!/bin/bash
+            set -euo pipefail
+            exec > /var/log/user-data.log 2>&1
+            MOUNT_POINT="/opt/minecraft"
+            DEVICE="/dev/sdf"
+            NVME_DEVICE="/dev/nvme1n1"
+            MC_USER="minecraft"
+
+            echo "=== Minecraft bootstrap starting ==="
+
+            # Wait for EBS volume
+            for i in $(seq 1 60); do
+              if [ -b "$NVME_DEVICE" ]; then
+                DEVICE="$NVME_DEVICE"
+                break
+              elif [ -b "$DEVICE" ]; then
+                break
+              fi
+              sleep 5
+            done
+            if [ ! -b "$DEVICE" ]; then
+              echo "ERROR: No data volume"
+              exit 1
+            fi
+
+            mkdir -p "$MOUNT_POINT"
+            if mountpoint -q "$MOUNT_POINT"; then
+              echo "$MOUNT_POINT already mounted"
+            else
+              mount "$DEVICE" "$MOUNT_POINT"
+              echo "Mounted $DEVICE to $MOUNT_POINT"
+            fi
+
+            # Install Java
+            yum install -y java-25-amazon-corretto-headless unzip || true
+
+            # Install mcrcon (prebuilt static binary)
+            if [ ! -f /usr/local/bin/mcrcon ]; then
+              cd /tmp
+              curl -sLO https://github.com/Tiiffi/mcrcon/releases/download/v0.7.2/mcrcon-0.7.2-linux-x86-64-static.zip
+              unzip -o mcrcon-0.7.2-linux-x86-64-static.zip
+              cp mcrcon-0.7.2-linux-x86-64-static/mcrcon /usr/local/bin/
+              chmod +x /usr/local/bin/mcrcon
+              rm -rf mcrcon-0.7.2-linux-x86-64-static*
+            fi
+
+            id "$MC_USER" &>/dev/null || useradd -r -m -d "$MOUNT_POINT" -s /bin/bash "$MC_USER"
+            chown -R "$MC_USER":"$MC_USER" "$MOUNT_POINT"
+
+            # Minecraft service — calls custom start.sh from data volume
+            cat > /etc/systemd/system/minecraft.service <<'SVC'
+            [Unit]
+            Description=Minecraft Server
+            After=network.target local-fs.target
+            [Service]
+            User=minecraft
+            WorkingDirectory=/opt/minecraft
+            ExecStart=/bin/bash /opt/minecraft/start.sh
+            Restart=on-failure
+            RestartSec=10
+            [Install]
+            WantedBy=multi-user.target
+            SVC
+
+            # Spot watcher — uses mcrcon for RCON
+            cat > /usr/local/bin/spot-watcher.sh <<'WATCHER'
+            #!/bin/bash
+            METADATA_URL="http://169.254.169.254/latest/meta-data/spot/instance-action"
+            TOKEN_URL="http://169.254.169.254/latest/api/token"
+            RCON_PASS_FILE="/opt/minecraft/rcon-password"
+
+            get_token() { curl -sf -X PUT "$TOKEN_URL" -H "X-aws-ec2-metadata-token-ttl-seconds: 300"; }
+            TOKEN=$(get_token)
+            echo "Spot watcher started"
+
+            while true; do
+              CODE=$(curl -s -o /dev/null -w "%{http_code}" -H "X-aws-ec2-metadata-token: $TOKEN" "$METADATA_URL")
+              if [ "$CODE" -eq 401 ]; then
+                TOKEN=$(get_token)
+              elif [ "$CODE" -eq 200 ]; then
+                echo "*** SPOT INTERRUPTION DETECTED ***"
+                RCON_PASS=$(cat "$RCON_PASS_FILE" 2>/dev/null || echo "minecraft")
+                /usr/local/bin/mcrcon -H 127.0.0.1 -P 25575 -p "$RCON_PASS" "say Server shutting down for maintenance..." "save-all" || true
+                sleep 5
+                /usr/local/bin/mcrcon -H 127.0.0.1 -P 25575 -p "$RCON_PASS" "stop" || true
+                echo "Minecraft stopped. Waiting for termination."
+                sleep 120; exit 0
+              fi
+              sleep 5
+            done
+            WATCHER
+            chmod +x /usr/local/bin/spot-watcher.sh
+
+            cat > /etc/systemd/system/spot-watcher.service <<'SVC'
+            [Unit]
+            Description=EC2 Spot Interruption Watcher
+            After=minecraft.service
+            Requires=minecraft.service
+            [Service]
+            ExecStart=/usr/local/bin/spot-watcher.sh
+            Restart=always
+            RestartSec=5
+            [Install]
+            WantedBy=multi-user.target
+            SVC
+
+            systemctl daemon-reload
+            systemctl enable minecraft spot-watcher
+            systemctl start minecraft
+            sleep 10
+            systemctl start spot-watcher
+            echo "=== Bootstrap complete ==="
+
+  # ---- Lambda Function ----
+  RecoveryFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: minecraft-recovery
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 300
+      Role: !GetAtt LambdaRole.Arn
+      Code:
+        ZipFile: |
+          import json, time, boto3
+
+          ec2 = boto3.client("ec2")
+          ssm = boto3.client("ssm")
+          PREFIX = "/minecraft"
+
+          def get_param(name):
+              return ssm.get_parameter(Name=f"{PREFIX}/{name}")["Parameter"]["Value"]
+
+          def put_param(name, value):
+              ssm.put_parameter(Name=f"{PREFIX}/{name}", Value=value, Overwrite=True)
+
+          def wait_volume(vid, target="available", timeout=120):
+              for _ in range(timeout // 5):
+                  if ec2.describe_volumes(VolumeIds=[vid])["Volumes"][0]["State"] == target:
+                      return
+                  time.sleep(5)
+              raise TimeoutError(f"Volume {vid} not {target}")
+
+          def wait_instance(iid, target="running", timeout=180):
+              for _ in range(timeout // 5):
+                  state = ec2.describe_instances(InstanceIds=[iid])["Reservations"][0]["Instances"][0]["State"]["Name"]
+                  if state == target:
+                      return
+                  time.sleep(5)
+              raise TimeoutError(f"Instance {iid} not {target}")
+
+          def handler(event, context):
+              print(json.dumps(event))
+              instance_id = event.get("detail", {}).get("instance-id", "")
+              current_id = get_param("instance-id")
+              if instance_id != current_id:
+                  print(f"Ignoring {instance_id}, current={current_id}")
+                  return {"status": "skipped"}
+
+              vol_id = get_param("ebs-volume-id")
+              eip_id = get_param("eip-allocation-id")
+
+              # Terminate if stopped, then wait for termination
+              try:
+                  state = ec2.describe_instances(InstanceIds=[instance_id])["Reservations"][0]["Instances"][0]["State"]["Name"]
+                  if state == "stopped":
+                      ec2.terminate_instances(InstanceIds=[instance_id])
+                      print(f"Terminated stopped instance {instance_id}")
+                  if state != "terminated":
+                      wait_instance(instance_id, "terminated", 120)
+              except Exception:
+                  pass
+
+              # Disassociate EIP
+              try:
+                  addrs = ec2.describe_addresses(AllocationIds=[eip_id])["Addresses"]
+                  if addrs and addrs[0].get("AssociationId"):
+                      ec2.disassociate_address(AssociationId=addrs[0]["AssociationId"])
+              except Exception as e:
+                  print(f"EIP: {e}")
+
+              # Detach volume
+              vol = ec2.describe_volumes(VolumeIds=[vol_id])["Volumes"][0]
+              if vol["State"] == "in-use":
+                  ec2.detach_volume(VolumeId=vol_id, Force=True)
+                  wait_volume(vol_id, "available")
+
+              # Launch replacement
+              lt_id = get_param("launch-template-id")
+              types = get_param("instance-types").split(",")
+              az = ec2.describe_volumes(VolumeIds=[vol_id])["Volumes"][0]["AvailabilityZone"]
+              subnets = ec2.describe_subnets(SubnetIds=get_param("subnet-ids").split(","))["Subnets"]
+              subnet = next((s["SubnetId"] for s in subnets if s["AvailabilityZone"] == az), None)
+
+              new_id = None
+              for market in ["spot", "on-demand"]:
+                  for itype in types:
+                      try:
+                          params = dict(
+                              LaunchTemplate={"LaunchTemplateId": lt_id, "Version": "$Latest"},
+                              InstanceType=itype.strip(), MinCount=1, MaxCount=1, SubnetId=subnet,
+                              TagSpecifications=[{"ResourceType": "instance", "Tags": [
+                                  {"Key": "minecraft-server", "Value": "true"},
+                                  {"Key": "Name", "Value": "minecraft-server"}]}])
+                          if market == "spot":
+                              params["InstanceMarketOptions"] = {"MarketType": "spot", "SpotOptions": {"SpotInstanceType": "one-time"}}
+                          new_id = ec2.run_instances(**params)["Instances"][0]["InstanceId"]
+                          print(f"Launched {new_id} ({market}/{itype})")
+                          break
+                      except Exception as e:
+                          print(f"Failed {market}/{itype}: {e}")
+                  if new_id:
+                      break
+
+              if not new_id:
+                  raise RuntimeError("All launch attempts failed")
+
+              wait_instance(new_id, "running")
+              ec2.attach_volume(VolumeId=vol_id, InstanceId=new_id, Device="/dev/sdf")
+              wait_volume(vol_id, "in-use")
+              ec2.associate_address(AllocationId=eip_id, InstanceId=new_id)
+              put_param("instance-id", new_id)
+              return {"status": "recovered", "instance_id": new_id}
+
+  # ---- EventBridge Rules ----
+  SpotInterruptionRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: minecraft-spot-interruption
+      EventPattern:
+        source:
+          - aws.ec2
+        detail-type:
+          - EC2 Spot Instance Interruption Warning
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt RecoveryFunction.Arn
+          Id: recovery-lambda
+
+  InstanceStateChangeRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: minecraft-instance-terminated
+      EventPattern:
+        source:
+          - aws.ec2
+        detail-type:
+          - EC2 Instance State-change Notification
+        detail:
+          state:
+            - terminated
+            - stopped
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt RecoveryFunction.Arn
+          Id: recovery-lambda
+
+  LambdaInvokePermissionSpot:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref RecoveryFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SpotInterruptionRule.Arn
+
+  LambdaInvokePermissionState:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref RecoveryFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt InstanceStateChangeRule.Arn
+
+Outputs:
+  ElasticIP:
+    Value: !Ref ElasticIP
+    Description: Static IP for Minecraft players to connect to
+  EipAllocationId:
+    Value: !GetAtt ElasticIP.AllocationId
+    Description: Elastic IP allocation ID
+  DataVolumeId:
+    Value: !Ref DataVolume
+    Description: EBS volume holding Minecraft world data
+  SecurityGroupId:
+    Value: !GetAtt SecurityGroup.GroupId
+  LaunchTemplateId:
+    Value: !Ref LaunchTemplate
+  RecoveryFunctionArn:
+    Value: !GetAtt RecoveryFunction.Arn
